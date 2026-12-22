@@ -1,0 +1,5 @@
+aiohttp
+croniter
+py-cord
+python-dotenv
+xdk
