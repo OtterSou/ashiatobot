@@ -1,4 +1,4 @@
-X_FILTER = 'from:Blue_ArchiveJP OR (from:EN_BlueArchive (filter:videos OR url:youtu.be OR url:youtube.com OR url:www.youtube.com OR #BlueArchive4PanelManga))'
+X_FILTER = 'from:Blue_ArchiveJP OR (from:EN_BlueArchive (has:videos OR url:youtu.be OR url:youtube.com OR url:www.youtube.com OR #BlueArchive4PanelManga))'
 # YOUTUBE_ID = [
 #     'UCmgf8DJrAXFnU7j3u0kklUQ', # JP
 #     'UCsrnDYrkovQhCCE8kwKcvKQ', # Global
