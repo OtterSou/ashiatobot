@@ -92,10 +92,10 @@ async def videos(session, channel_id, api_key):
     ) as response:
         items = (await response.json())["items"]
     ids = (item["contentDetails"]["videoId"] for item in items)
-    return {vid: {"content": f"https://www.youtube.com/watch?v={vid}"} for vid in ids}
+    return {vid: {"content": f"https://youtu.be/{vid}"} for vid in ids}
 
 
-def reset_rules(stream, handles):
+def reset_rules(stream, x_filter):
     ids = []
     for page in stream.get_rules():
         if page.errors:
@@ -105,28 +105,39 @@ def reset_rules(stream, handles):
     changes = []
     if ids:
         changes.append(UpdateRulesRequest(delete={"ids": ids}))
-    changes.append(UpdateRulesRequest(add=[{"value": f"from:{h}"} for h in handles]))
+    changes.append(UpdateRulesRequest(add=[{"value": x_filter}]))
     for change in changes:
         result = stream.update_rules(body=change)
         if result.errors:
             raise ValueError(result.errors)
 
 
-def read_x(token, handles, publish, stopped):
+def read_x(token, x_filter, publish, stopped):
     client = xdk.Client(bearer_token=token, timeout=30)
     configured = False
     delay = 5
     while not stopped.is_set():
         try:
             if not configured:
-                reset_rules(client.stream, handles)
+                reset_rules(client.stream, x_filter)
                 configured = True
-            for event in client.stream.posts(stream_config=xdk.StreamConfig(idle_timeout=90)):
+            for event in client.stream.posts(
+                tweet_fields=["referenced_tweets"],
+                stream_config=xdk.StreamConfig(idle_timeout=90),
+            ):
                 if stopped.is_set():
                     return
                 if event.data and event.data.id:
                     delay = 5
-                    publish(f"https://x.com/i/status/{event.data.id}")
+                    # xdk models referenced_posts, while X v2 can return referenced_tweets.
+                    data = event.data.model_dump(include={"referenced_posts", "referenced_tweets"})
+                    references = data.get("referenced_posts") or data.get("referenced_tweets") or []
+                    post_id = event.data.id
+                    for reference in references:
+                        if reference.get("type") == "retweeted" and reference.get("id"):
+                            post_id = reference["id"]
+                            break
+                    publish(f"https://fixupx.com/i/status/{post_id}")
                 elif event.errors:
                     logging.warning("X stream: %s", event.errors)
         except Exception:
@@ -135,14 +146,14 @@ def read_x(token, handles, publish, stopped):
         delay = min(delay * 2, 900)
 
 
-async def watch_x(token, handles, send):
+async def watch_x(token, x_filter, send):
     # xdk の同期ストリームは無期限に待機するため専用スレッドで受信する。
     loop = asyncio.get_running_loop()
     queue = asyncio.Queue()
     stopped = threading.Event()
     publish = partial(loop.call_soon_threadsafe, queue.put_nowait)
     threading.Thread(
-        target=read_x, args=(token, handles, publish, stopped), daemon=True
+        target=read_x, args=(token, x_filter, publish, stopped), daemon=True
     ).start()
     try:
         while True:
@@ -155,17 +166,10 @@ async def watch_x(token, handles, send):
         stopped.set()
 
 
-async def monitor(send, settings, token, api_key):
-    async with aiohttp.ClientSession(
-        raise_for_status=True, timeout=aiohttp.ClientTimeout(total=30)
-    ) as session, asyncio.TaskGroup() as tasks:
-        if settings["X_USER_HANDLE"]:
-            stream = partial(watch_x, token, settings["X_USER_HANDLE"], send)
-            tasks.create_task(schedule(stream, None))
-        tasks.create_task(schedule(Feed(partial(news, session), send).poll, "1 * * * *"))
-        for channel_id in settings["YOUTUBE_ID"]:
-            feed = Feed(partial(videos, session, channel_id, api_key), send)
-            tasks.create_task(schedule(feed.poll, "3 * * * *"))
+async def monitor(send, settings, token):
+    if settings["X_FILTER"]:
+        stream = partial(watch_x, token, settings["X_FILTER"], send)
+        await schedule(stream, None)
 
 
 def main():
@@ -175,15 +179,21 @@ def main():
     settings = tomllib.loads((root / "settings.toml").read_text(encoding="utf-8"))
     client = discord.Client(intents=discord.Intents.none())
     channel = client.get_partial_messageable(int(os.environ["DISCORD_CHANNEL_ID"]))
+    owner_id = int(os.environ["DISCORD_OWNER_ID"])
     token = os.environ["X_BEARER_TOKEN"]
-    api_key = os.environ["YOUTUBE_API_KEY"]
     task = None
 
     @client.event
     async def on_ready():
         nonlocal task
-        if task is None:
-            task = asyncio.create_task(monitor(channel.send, settings, token, api_key))
+        if task is not None:
+            return
+        task = asyncio.create_task(monitor(channel.send, settings, token))
+        try:
+            owner = await client.fetch_user(owner_id)
+            await owner.send("ready")
+        except discord.HTTPException:
+            logging.exception("オーナーに起動通知を送信できませんでした")
 
     client.run(os.environ["DISCORD_BOT_TOKEN"])
 
